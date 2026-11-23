@@ -24,7 +24,7 @@ from Bio import SeqIO
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
-APP_VERSION = "2026.11.17-ab1-v25"
+APP_VERSION = "2026.11.23-ab1-v26"
 RERUN_RULE_VERSION = "quality-review-v1"
 # 재반응 전후 검증 전의 보수적 검토 기준. 성공 확률이나 사내 SOP가 아니다.
 RERUN_REFERENCE_FRACTION = 0.80
@@ -66,6 +66,8 @@ MAX_TIED_CORE_ALIGNMENTS = 16
 # 짧은 Gap 쌍의 내부 연속 지지만으로 배제하지 않기 위한 제한적 바깥 지지.
 # 실제 ACE와 대조한 경험적 범위이며 새로운 샘플의 성공 확률이 아니다.
 MIN_FLANKED_GAP_Q20_ANCHOR = 5
+# 모든 동점 배치에서 Q10 지지가 유지되는 혼합 품질 Gap 쌍의 경험적 하한.
+MIN_VARIABLE_GAP_OUTER_Q20 = 3
 MIN_PERSISTENT_TERMINAL_GAP_REGIONS = 3
 # 같은 read 구간에서 반대 방향 Gap 쌍이 가린 강한 염기 차이를 확인한다.
 MIN_COMPENSATING_Q30_MISMATCHES = 2
@@ -584,6 +586,9 @@ def inspect_overlap(forward: Read, reverse: Read):
         weak_extension = weak_two_end_extension(forward, reverse, overlap)
         if weak_extension:
             overlap['weak_two_end_extension'] = weak_extension
+        variable_gaps = consistent_variable_short_gaps(forward, reverse, overlap)
+        if variable_gaps:
+            overlap[variable_gaps['rule']] = variable_gaps
     return overlap
 
 
@@ -822,6 +827,176 @@ def weak_two_end_extension(forward, reverse, overlap):
     return dict(main_tied_alignments_checked=len(mains), core_tied_alignments_checked=len(cores),
         best_outer_q20_anchors=anchors, mismatch=mismatch, weak_gap_support_range=[weak[k] for k in bounds],
         retained_gap_support_range=[variable[k] for k in bounds], one_gap_cores=one_gap_cores)
+
+
+def _variable_short_gap_pattern(overlap):
+    """두 점수의 동점 배치 전체를 비교할 중간 품질 단염기 Gap 후보."""
+    if (not overlap or not MIN_OVERLAP_BASES <= overlap['paired_bases'] <= MAX_SHORT_GAP_PAIR_BASES
+            or overlap['connection'] not in ('F → R', 'R → F')
+            or overlap['gaps'] not in (2, 3) or overlap['longest_gap'] != 1
+            or overlap['mismatches'] or overlap['ambiguous'] or overlap['q20_base_conflicts']
+            or overlap['gap_identity'] < MIN_GAP_IDENTITY
+            or overlap['q20_matches'] < MIN_CLIPPED_CORE_Q20_MATCHES
+            or overlap['junction_q20'] > MAX_SHORT_LOW_Q_JUNCTION
+            or overlap['junction_unaligned'] > MAX_SHORT_LOW_Q_JUNCTION):
+        return None
+    gaps = overlap['equivalent_gap_support']
+    if len(gaps) != overlap['gaps'] or {g['kind'] for g in gaps} != {'F Gap', 'R Gap'}:
+        return None
+    strong = [g for g in gaps if 20 <= g['min_support_q'] < SHORT_GAP_MAX_SUPPORT_Q]
+    variable = [g for g in gaps if SHORT_GAP_MIN_SUPPORT_Q <= g['min_support_q'] < 20
+                <= g['max_support_q'] < SHORT_GAP_MAX_SUPPORT_Q]
+    if len(strong) != 1 or len(variable) != len(gaps) - 1:
+        return None
+    if any(g['kind'] == strong[0]['kind'] for g in variable):
+        return None
+    if len(gaps) == 2:
+        if min(overlap['gap_outer_q20_anchors'].values()) < MIN_VARIABLE_GAP_OUTER_Q20:
+            return None
+        rule = 'supported_variable_gap_pair'
+    else:
+        if overlap['junction_q20']:
+            return None
+        # 3곳 중 같은 방향의 두 차이가 가까운 말단에 반복되는 경우만 검사한다.
+        first, last = sorted(variable, key=lambda g:g['column'])
+        if (max(p['column'] for p in last['placements']) - min(p['column'] for p in first['placements'])
+                > LOW_QUALITY_END_COLUMNS):
+            return None
+        outer = min(max(p['column'] for p in first['placements']) - 1,
+                    len(overlap['markers']) - min(p['column'] for p in last['placements']))
+        if outer > LOW_QUALITY_END_COLUMNS:
+            return None
+        rule = 'persistent_variable_gap_cluster'
+    return dict(rule=rule, gap_count=len(gaps), source_gaps={_equivalent_gap_source_key(overlap,g):
+                (g['min_support_q'],g['max_support_q']) for g in gaps})
+
+
+def consistent_variable_short_gaps(forward, reverse, overlap):
+    """선택된 낮은 Gap Q 한 개로 전체 길이 차이를 축소해 해석하지 않는다.
+
+    기본·보수적 정렬의 모든 최고 점수 후보가 같은 read 구간과 동일한
+    Gap 원본 위치 집합을 유지해야 한다. 중간 품질 Gap 두 곳과, 같은
+    방향의 차이가 추가되어 유지되는 세 곳을 구분한다. 짧은 말단만
+    제외하는 경우에도 모든 후보가 같은 중심으로 대응하는지 검사한다.
+    검사 상한을 넘거나 방향·중심 좌표가 달라지면 적용하지 않는다.
+    """
+    core = overlap.get('core_alignment')
+    if core and _variable_short_gap_pattern(core):
+        clipped = _consistent_clipped_variable_pair(forward,reverse,overlap)
+        if clipped:
+            return clipped
+    pattern = _variable_short_gap_pattern(overlap)
+    if not pattern or not core:
+        return None
+    span_keys = ('connection','reverse_orientation','forward_start','forward_end','reverse_start','reverse_end')
+    if any(overlap[k] != core[k] for k in span_keys):
+        return None
+    groups = []
+    for scores, reference in (((2,-3,-5,-1),overlap),((1,-2,-4,-3),core)):
+        candidates = _align_overlap(forward,reverse,scores,
+            alignment_limit=MAX_TIED_CORE_ALIGNMENTS+1,return_all=True)
+        if not candidates or max(c['score'] for c in candidates) != reference['score']:
+            return None
+        best = [c for c in candidates if c['score'] == reference['score']]
+        if not best or len(best) > MAX_TIED_CORE_ALIGNMENTS:
+            return None
+        for candidate in best:
+            if (any(candidate[k] != overlap[k] for k in span_keys)
+                    or _variable_short_gap_pattern(candidate) != pattern):
+                return None
+        groups.append(best)
+    all_candidates = groups[0] + groups[1]
+    best_anchors = {s:max(c['gap_outer_q20_anchors'][s] for c in all_candidates) for s in ('left','right')}
+    worst_anchors = {s:min(c['gap_outer_q20_anchors'][s] for c in all_candidates) for s in ('left','right')}
+    if pattern['gap_count'] == 3 and max(best_anchors.values()) >= MIN_GAP_PAIR_OUTER_Q20:
+        return None
+    return dict(rule=pattern['rule'], gap_count=pattern['gap_count'],
+        gap_support_ranges=[dict(kind=kind,source_positions=list(positions),min_support_q=bounds[0],max_support_q=bounds[1])
+            for (kind,positions),bounds in sorted(pattern['source_gaps'].items())],
+        main_tied_alignments_checked=len(groups[0]),core_tied_alignments_checked=len(groups[1]),
+        min_outer_q20_anchors=worst_anchors,max_outer_q20_anchors=best_anchors,
+        q20_conflict_count_range=[min(c['q20_conflicts'] for c in all_candidates),max(c['q20_conflicts'] for c in all_candidates)],
+        paired_bases=overlap['paired_bases'],q20_matches=overlap['q20_matches'],
+        junction_unaligned=overlap['junction_unaligned'],junction_q20=overlap['junction_q20'])
+
+
+def _consistent_clipped_variable_pair(forward,reverse,overlap):
+    """동점 말단의 염기 차이/추가 Gap이 같은 중간 품질 중심으로 대응하는지 확인."""
+    core = overlap['core_alignment']
+    pattern = _variable_short_gap_pattern(core)
+    if not pattern or pattern['gap_count'] != 2:
+        return None
+    if all(overlap[k] == core[k] for k in ('forward_start','forward_end','reverse_start','reverse_end')):
+        return None
+    # 안정적인 동일 중심 없이 일부 기본 정렬만 골라 통과시키지 않는다.
+    groups=[]
+    for scores,ref in (((2,-3,-5,-1),overlap),((1,-2,-4,-3),core)):
+        candidates=_align_overlap(forward,reverse,scores,
+            alignment_limit=MAX_TIED_CORE_ALIGNMENTS+1,return_all=True)
+        if not candidates or max(c['score'] for c in candidates)!=ref['score']:
+            return None
+        best=[c for c in candidates if c['score']==ref['score']]
+        if not best or len(best)>MAX_TIED_CORE_ALIGNMENTS:
+            return None
+        groups.append(best)
+    mains,cores=groups
+    span_keys=('connection','reverse_orientation','forward_start','forward_end','reverse_start','reverse_end')
+    for c in cores:
+        if (_variable_short_gap_pattern(c)!=pattern or any(c[k]!=core[k] for k in span_keys)):
+            return None
+    core_keys=set(pattern['source_gaps'])
+    matched_cores=set();removed_columns=[]
+    for main in mains:
+        if (main['connection']!=core['connection'] or main['reverse_orientation']!=core['reverse_orientation']
+                or not MIN_OVERLAP_BASES<=main['paired_bases']<=MAX_SHORT_GAP_PAIR_BASES
+                or main['gap_identity']<MIN_GAP_IDENTITY or main['q20_matches']<MIN_CLIPPED_CORE_Q20_MATCHES
+                or main['longest_gap']!=1 or main['ambiguous']
+                or main['junction_unaligned']>MAX_SHORT_LOW_Q_JUNCTION
+                or main['junction_q20']>MAX_SHORT_LOW_Q_JUNCTION):
+            return None
+        left=[core[f'{r}_start']-main[f'{r}_start'] for r in ('forward','reverse')]
+        right=[main[f'{r}_end']-core[f'{r}_end'] for r in ('forward','reverse')]
+        removed=len(main['markers'])-len(core['markers'])
+        if (min(left+right)<0 or max(left+right)>MAX_CORE_TRIM_COLUMNS
+                or (any(left) and any(right)) or not 1<=removed<=MAX_CORE_TRIM_COLUMNS
+                or not 0<=main['q20_matches']-core['q20_matches']<=MAX_CORE_TRIM_COLUMNS):
+            return None
+        gaps={_equivalent_gap_source_key(main,g):g for g in main['equivalent_gap_support']}
+        if (not core_keys<=gaps.keys()
+                or any((gaps[k]['min_support_q'],gaps[k]['max_support_q'])!=v
+                       for k,v in pattern['source_gaps'].items())):
+            return None
+        extra=set(gaps)-core_keys
+        if main['mismatches']==1 and main['gaps']==2 and not extra:
+            mismatch=next(e for e in main['events'] if e['kind']=='염기 불일치')
+            if mismatch['support_q']>=CORE_CONFLICT_QUALITY_LIMIT:
+                return None
+            def compatible(c):
+                return _end_clip_columns(main,c) is not None
+        elif not main['mismatches'] and main['gaps']==3 and len(extra)==1:
+            gap=gaps[next(iter(extra))]
+            if not SHORT_GAP_MIN_SUPPORT_Q<=gap['min_support_q']<=gap['max_support_q']<CORE_CONFLICT_QUALITY_LIMIT:
+                return None
+            event=next(e for e in main['events'] if e['column']==gap['column'])
+            def compatible(c):
+                return bool(_equivalent_clip_matches_v24(main,c,[event],(0,removed)))
+        else:
+            return None
+        found=[i for i,c in enumerate(cores) if compatible(c)]
+        if not found:
+            return None
+        matched_cores.update(found);removed_columns.append(removed)
+    if len(matched_cores)!=len(cores):
+        return None
+    anchors={s:min(c['gap_outer_q20_anchors'][s] for c in cores) for s in ('left','right')}
+    return dict(rule='supported_variable_gap_pair',gap_count=2,clipped_primary=True,
+        excluded_columns_range=[min(removed_columns),max(removed_columns)],
+        main_tied_alignments_checked=len(mains),core_tied_alignments_checked=len(cores),
+        gap_support_ranges=[dict(kind=kind,source_positions=list(positions),min_support_q=b[0],max_support_q=b[1])
+            for (kind,positions),b in sorted(pattern['source_gaps'].items())],
+        min_outer_q20_anchors=anchors, q20_conflict_count_range=[min(c['q20_conflicts'] for c in cores),max(c['q20_conflicts'] for c in cores)],
+        paired_bases=core['paired_bases'],q20_matches=core['q20_matches'],
+        junction_unaligned=core['junction_unaligned'],junction_q20=core['junction_q20'])
 
 
 def terminal_gap_pair(overlap):
@@ -1921,6 +2096,7 @@ def predict_contig(lengths, overlap, quality_bases=None):
     clipped_gap_core = supported_clipped_terminal_gap(overlap)
     terminal_q20_core = supported_terminal_q20_gap_core(overlap)
     flanked_pair = supported_flanked_mixed_gap_pair(overlap)
+    variable_pair = (overlap or {}).get('supported_variable_gap_pair')
     supported_ambiguous_end = supported_ambiguous_terminal_gap(overlap)
     if any((supported_pair, supported_core, equivalent_core, clipped_gap_core, terminal_q20_core, flanked_pair)):
         supported_ambiguous_end = None
@@ -1943,15 +2119,25 @@ def predict_contig(lengths, overlap, quality_bases=None):
         )
         terminal_realign_applied = (overlap["q20_conflict_rate"] > MAX_Q20_CONFLICT_RATE
                                     and terminal_realign_supported(overlap))
+        if variable_pair:
+            legacy_pair_support = any((supported_pair,equivalent_core,clipped_gap_core,terminal_q20_core,
+                                       flanked_pair,supported_ambiguous_end))
+            needs_pair_support = bool(short_gap_pair_reasons(overlap)) and not legacy_pair_support
+            needs_rate_support = (overlap['q20_conflict_rate'] > MAX_Q20_CONFLICT_RATE
+                and not any((single_indel,terminal_gap_exception_applied,terminal_realign_applied,
+                             supported_pair,equivalent_core,terminal_q20_core,supported_ambiguous_end,supported_two_ends)))
+            if not needs_pair_support and not needs_rate_support:
+                variable_pair = None
         if (overlap['q20_conflict_rate'] <= MAX_Q20_CONFLICT_RATE or single_indel
                 or terminal_gap_exception_applied or terminal_realign_applied
                 or any((supported_pair, equivalent_core, clipped_gap_core, terminal_q20_core,
-                        flanked_pair, supported_ambiguous_end))):
+                        flanked_pair, supported_ambiguous_end, variable_pair))):
             supported_two_ends = None
         if (overlap["q20_conflict_rate"] > MAX_Q20_CONFLICT_RATE
                 and not single_indel and not terminal_gap_exception_applied
                 and not terminal_realign_applied and not supported_pair and not equivalent_core
-                and not terminal_q20_core and not supported_ambiguous_end and not supported_two_ends):
+                and not terminal_q20_core and not supported_ambiguous_end and not supported_two_ends
+                and not variable_pair):
             reasons.append(f"복수 Gap 또는 염기 불일치의 Q20 충돌 비율이 {MAX_Q20_CONFLICT_RATE:.0%}를 초과합니다.")
         cluster = overlap["conflict_cluster"]
         if cluster["count"] >= MIN_CLUSTER_Q20_CONFLICTS:
@@ -1972,8 +2158,15 @@ def predict_contig(lengths, overlap, quality_bases=None):
             reasons.append(f"연결 경계에 정렬되지 않은 Q20 이상 염기가 {MAX_Q20_JUNCTION} bp를 초과합니다.")
         if overlap["longest_gap"] > MAX_GAP_RUN:
             reasons.append(f"연속 Gap이 {MAX_GAP_RUN} bp를 초과합니다.")
-        if not supported_pair and not equivalent_core and not clipped_gap_core and not terminal_q20_core and not flanked_pair and not supported_ambiguous_end:
+        if (not supported_pair and not equivalent_core and not clipped_gap_core and not terminal_q20_core
+                and not flanked_pair and not supported_ambiguous_end and not variable_pair):
             reasons.extend(short_gap_pair_reasons(overlap))
+        variable_cluster = overlap.get('persistent_variable_gap_cluster')
+        if variable_cluster:
+            lo,hi = variable_cluster['q20_conflict_count_range']
+            reasons.append('짧은 겹침에 단염기 Gap 세 곳이 두 정렬의 모든 최고 점수 배치에서 같은 read 위치에 남습니다. '
+                           f'가까운 같은 방향 Gap 두 곳은 동점 배치에 따라 Q20 충돌 수를 {lo}–{hi}개로 바꾸므로, '
+                           '낮은 충돌 수 한 개만으로 연결을 허용하지 않습니다 (검증용 보정).')
         if stable_mixed_pair and not any(reason.startswith('짧은 겹침에 Q20 이상 Gap과') for reason in reasons):
             reasons.append('짧은 겹침의 반대 방향 Gap 쌍은 동점 배치에 따라 충돌 Q가 달라지지만, '
                            f"두 Gap 사이 연속 Q20 일치는 {stable_mixed_pair['between_q20_run']} bp로 짧고 "
@@ -2111,6 +2304,8 @@ def predict_contig(lengths, overlap, quality_bases=None):
                 result.setdefault('rejection_evidence', {})['stable_mixed_short_pair'] = stable_mixed_pair
             if weak_extension:
                 result.setdefault('rejection_evidence', {})['weak_two_end_extension'] = weak_extension
+            if variable_cluster:
+                result.setdefault('rejection_evidence', {})['persistent_variable_gap_cluster'] = variable_cluster
         warning=internal_low_quality_alignment(overlap)
         if warning:
             result['alignment_review']=warning
@@ -2130,6 +2325,18 @@ def predict_contig(lengths, overlap, quality_bases=None):
                       "(충돌 비율 예외: 검증용 보정).")
     result = {"label": "Contig 생성", "state": "joined", "generated": True, "reasons": passed}
     corrections = {}
+    if variable_pair:
+        corrections['supported_variable_gap_pair'] = variable_pair
+        anchors=variable_pair['min_outer_q20_anchors']
+        if variable_pair.get('clipped_primary'):
+            lo,hi=variable_pair['excluded_columns_range']
+            passed.append(f'같은 점수의 말단 차이는 {lo}–{hi}개 정렬 열 이내에서 제외되고, 모든 후보에 '
+                          '같은 원본 위치의 중간 품질 Gap 두 곳과 바깥 연속 Q20 지지가 남습니다. '
+                          '특정 동점 배치만 선택하지 않고 중심 일치에 근거해 연결을 허용했습니다 (검증용 보정).')
+        else:
+            passed.append('모든 최고 점수의 기본·보수적 정렬에서 두 Gap의 원본 위치와 중간 품질 지지가 유지됩니다. '
+                          f"추가 말단 제외 없이 연결 끝 잔여가 {variable_pair['junction_unaligned']} bp이고 바깥 연속 Q20 일치가 최소 {anchors['left']} / "
+                          f"{anchors['right']} bp 남아, 혼합 품질 Gap 쌍에 제한적으로 연결을 허용했습니다 (검증용 보정).")
     if supported_two_ends:
         corrections['supported_two_ends_single_core'] = supported_two_ends
         passed.append('동점 Gap 배치에서 양끝의 짧은 차이를 제외해도 단일 Gap 중심과 양쪽 바깥 Q20 지지가 '
@@ -2277,6 +2484,8 @@ def summary_rows(rows):
             "동점 배치에 유지되는 짧은 혼합 Gap 쌍 검사": stable_mixed_short_pair(row['overlap']) is not None,
             "양끝 Gap 동점 품질 모호성 검사": bool(overlap.get('unstable_terminal_gap_pair')),
             "양끝 확장의 Q20 지지 부족 검사": bool(overlap.get('weak_two_end_extension')),
+            "동점 배치의 반복 혼합 품질 Gap 세 곳 검사": bool(overlap.get('persistent_variable_gap_cluster')),
+            "동점 배치의 중간 품질 Gap 쌍 보정 적용": 'supported_variable_gap_pair' in prediction.get('applied_corrections', {}),
             "반대 Gap 배치의 Q30 염기 차이 검사": compensation is not None,
             "대체 배치의 Q30 염기 차이 개수": compensation['q30_mismatch_count'] if compensation else 0,
             "긴 겹침 양방향 반복 Gap 검사": persistent_moderate_bidirectional_gaps(row['overlap']) is not None,
@@ -2506,6 +2715,16 @@ def recommend_rerun(reads, rows):
 def plain_reason(reason, row):
     """기존 판정 규칙을 바꾸지 않고 그 의미를 쉬운 문장으로 설명한다."""
     o = row['overlap'] or {}
+    if reason.startswith('짧은 겹침에 단염기 Gap 세 곳이'):
+        return ('한 위치만 보면 품질 좋은 차이가 하나처럼 보이지만, 같은 점수로 맞는 위치를 바꾸면 '
+                '차이가 여러 곳에서 품질 기준을 넘습니다. 더 엄격히 맞춰도 같은 방향의 길이 차이가 '
+                '가깝게 반복되어 Contig2로 예상합니다.')
+    if reason.startswith('모든 최고 점수의 기본·보수적 정렬에서 두 Gap의'):
+        return ('끝부분을 더 잘라내지 않아도 연결 끝에 남는 염기가 허용 범위 안에 있습니다. 같은 점수의 모든 배치에서 '
+                '두 길이 차이의 위치와 일정 수준의 품질 지지가 유지되어, 기존 혼합 품질 제한을 보완해 생성을 예상합니다.')
+    if reason.startswith('같은 점수의 말단 차이는'):
+        return ('끝의 염기 차이나 빈칸 배치가 달라져도, 짧은 끝부분을 제외하면 같은 중심 구간이 남습니다. '
+                '모든 배치에서 이 중심의 길이 차이 두 곳과 품질 지지를 확인해 생성을 예상합니다.')
     if reason.startswith('짧은 겹침의 양끝을'):
         return ('겹치는 구간의 양끝까지 맞춰도 두 읽기가 모두 품질 좋게 일치하는 염기는 거의 늘지 않았습니다. '
                 '끝부분을 빼고 다시 맞춰도 빈칸의 품질 판단이 배치에 따라 달라져 Contig2로 예상합니다.')
