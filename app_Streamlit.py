@@ -3,8 +3,8 @@
 실행: python -m streamlit run "app_Streamlit(5).py"
 설치(Python 3.12 권장): python -m pip install -r requirements.txt
 
-기본 일곱 조건에 동일한 정렬·품질 판정 규칙을 적용한다. 결과는 경험적 예측이며
-실제 조립 결과나 검증된 성공 확률이 아니다. 샘플별 정답 보정은 사용하지 않는다.
+기본 일곱 조건을 비교한다. 20/10에서는 Gap 배치에 민감한 연결을 한 번 더
+확인한다. 결과는 경험적 예측이며 실제 조립 결과나 검증된 성공 확률이 아니다.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from Bio import SeqIO
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
-APP_VERSION = "2026.11.26-ab1-v28"
+APP_VERSION = "2026.12.01-ab1-v29"
 RERUN_RULE_VERSION = "quality-review-v1"
 # 재반응 전후 검증 전의 보수적 검토 기준. 성공 확률이나 사내 SOP가 아니다.
 RERUN_REFERENCE_FRACTION = 0.80
@@ -40,6 +40,11 @@ MIN_OVERLAP_BASES = 30
 MIN_GAP_IDENTITY = 90.0
 MIN_Q20_MATCHES = 20
 MAX_Q20_CONFLICT_RATE = 0.02
+PRIMARY_OVERLAP_SCORES = (2, -3, -5, -1)
+CONSERVATIVE_OVERLAP_SCORES = (1, -2, -4, -3)
+# 20/10 동점 비교의 계산 상한. 전체 확인이 불가능하면 기존 판정을 유지한다.
+MAX_QT20_10_TIED_ALIGNMENTS = 8192
+MAX_QT20_10_TIED_READ_POSITIONS = 2_500_000
 MAX_Q20_JUNCTION = 10
 MAX_GAP_RUN = 5
 CONFLICT_CLUSTER_COLUMNS = 100
@@ -518,9 +523,9 @@ def inspect_overlap(forward: Read, reverse: Read):
     보수적 비교의 점수는 제공된 두 실제 정렬의 끝 좌표와 대응했다.
     두 비교는 동일한 절단 서열을 사용하며 별도의 조립 프로그램을 실행하지 않는다.
     """
-    overlap = _align_overlap(forward, reverse, (2, -3, -5, -1))
+    overlap = _align_overlap(forward, reverse, PRIMARY_OVERLAP_SCORES)
     if overlap is not None:
-        overlap["core_alignment"] = _align_overlap(forward, reverse, (1, -2, -4, -3))
+        overlap["core_alignment"] = _align_overlap(forward, reverse, CONSERVATIVE_OVERLAP_SCORES)
         core = overlap['core_alignment']
         if (core and MIN_OVERLAP_BASES <= overlap['paired_bases'] <= MAX_SHORT_GAP_PAIR_BASES
                 and overlap['gaps'] == 2
@@ -2111,7 +2116,7 @@ def predict_contig(lengths, overlap, quality_bases=None):
     Q20 유효 염기 수, 양쪽 반복 gap 검사, 말단 gap 쌍과 연속 지지는 검증용 보정이다.
     짧은 겹침에서는 저품질 gap도 포함한 반대 방향 쌍을 별도로 검토한다.
     긴 저품질 겹침은 별도의 품질·배치 검사를 모두 통과할 때만 보정한다.
-    모든 조건에 동일한 규칙을 사용하며, 실측 성공 확률로 환산하지 않는다.
+    기본 판정 규칙은 공통이며, 실측 성공 확률로 환산하지 않는다.
     """
     if min(lengths) < MIN_READ_BASES:
         short = ", ".join(name for name, length in zip(("F", "R"), lengths) if length < MIN_READ_BASES)
@@ -2442,6 +2447,115 @@ def predict_contig(lengths, overlap, quality_bases=None):
     return result
 
 
+def _q20_alignment_path(coords, fseq, rseq, fq, rq):
+    """한 배치의 Q20 일치, 염기 차이, Gap 지지를 기존 기준대로 계산한다."""
+    matches = conflicts = mismatches = gap_regions = 0
+    for (f, r), (next_f, next_r) in zip(coords, coords[1:]):
+        if next_f > f and next_r > r:
+            for a, b, qa, qb in zip(fseq[f:next_f], rseq[r:next_r], fq[f:next_f], rq[r:next_r]):
+                if qa < 20 or qb < 20:
+                    continue
+                if a == b and a != 'N':
+                    matches += 1
+                else:
+                    conflicts += 1
+                    mismatches += a != 'N' and b != 'N'
+        elif next_f > f:
+            if 0 < r < len(rq) and min(rq[r-1], rq[r]) >= 20:
+                supported = sum(q >= 20 for q in fq[f:next_f])
+                conflicts += supported
+                gap_regions += supported > 0
+        elif 0 < f < len(fq) and min(fq[f-1], fq[f]) >= 20:
+            supported = sum(q >= 20 for q in rq[r:next_r])
+            conflicts += supported
+            gap_regions += supported > 0
+    return matches, conflicts, mismatches, gap_regions
+
+
+def _tied_q20_evidence(forward, reverse, selected, scores):
+    """같은 방향과 양끝에서 최고 점수인 배치 전부를 비교한다."""
+    fseq, raw_r = normalize_sequence(forward.sequence), normalize_sequence(reverse.sequence)
+    complement_r = str(Seq(raw_r).reverse_complement())
+    complemented = selected['reverse_orientation'] == 'Reverse complement'
+    rseq, other = (complement_r, raw_r) if complemented else (raw_r, complement_r)
+    fq, rq = forward.qualities, reverse.qualities[::-1] if complemented else reverse.qualities
+    match, mismatch, gap_open, gap_extend = scores
+    aligner = PairwiseAligner(mode='local', match_score=match, mismatch_score=mismatch,
+                              open_gap_score=gap_open, extend_gap_score=gap_extend)
+    aligner.wildcard = 'N'
+    candidates = aligner.align(fseq, rseq)
+    if candidates.score != selected['score'] or aligner.score(fseq, other) >= candidates.score:
+        return None
+    try:
+        count = len(candidates)
+    except OverflowError:
+        return None
+    start = [selected['forward_start'], selected['reverse_start']]
+    end = [selected['forward_end'], selected['reverse_end']]
+    span = sum(end) - sum(start)
+    if not 0 < count <= MAX_QT20_10_TIED_ALIGNMENTS or count * span > MAX_QT20_10_TIED_READ_POSITIONS:
+        return None
+
+    low, high, min_mismatches = 1.0, 0.0, span
+    above_limit = above_with_repeated_gaps = 0
+    for candidate in candidates:
+        coords = candidate.coordinates.T.tolist()
+        if coords[0] != start or coords[-1] != end:
+            return None
+        matches, conflicts, mismatches, gap_regions = _q20_alignment_path(coords, fseq, rseq, fq, rq)
+        rate = conflicts / (matches + conflicts) if matches + conflicts else 0.0
+        low, high = min(low, rate), max(high, rate)
+        min_mismatches = min(min_mismatches, mismatches)
+        above_limit += rate > MAX_Q20_CONFLICT_RATE
+        above_with_repeated_gaps += rate > MAX_Q20_CONFLICT_RATE and gap_regions >= 2
+    return dict(tied_alignments=count, above_limit=above_limit,
+                above_limit_with_repeated_gaps=above_with_repeated_gaps,
+                min_q20_base_mismatches=min_mismatches, conflict_rate_range=[low, high],
+                selected_conflict_rate=selected['q20_conflict_rate'])
+
+
+def confirm_qt20_window10_join(prediction, overlap, forward, reverse):
+    """20/10의 긴 겹침에서 한 동점 배치만 선택해 생성이 예측되는 경우를 재검사한다.
+
+    양끝·방향은 그대로인데 빈칸 배치가 달라진 경우에만 비교한다. 두 점수 모두
+    동점 후보의 과반수가 기존 Q20 충돌 기준을 넘고, 보수적 비교의 과반수에
+    복수 Gap 구간 및 모든 보수적 배치에 Q20 염기 불일치가 남는 경우만 제한한다.
+    동점 후보는 독립 표본이 아니며, 이 검사는 조립 성공 확률을 계산하지 않는다.
+    """
+    if (not prediction['generated'] or prediction.get('decision_rule')
+            or prediction.get('applied_corrections') or not overlap):
+        return prediction
+    core = overlap.get('core_alignment')
+    geometry = ('forward_start', 'forward_end', 'reverse_start', 'reverse_end', 'reverse_orientation', 'connection')
+    if (not core or overlap['connection'] not in ('F → R', 'R → F')
+            or any(overlap[k] != core[k] for k in geometry)
+            or min(overlap['paired_bases'], core['paired_bases']) <= MAX_SHORT_GAP_PAIR_BASES
+            or overlap['q20_conflict_rate'] > MAX_Q20_CONFLICT_RATE
+            or overlap['q20_base_conflicts'] or not overlap['q20_gap_conflicts']
+            or not core['q20_base_conflicts'] or not core['q20_gap_conflicts']):
+        return prediction
+    main_ties = _tied_q20_evidence(forward, reverse, overlap, PRIMARY_OVERLAP_SCORES)
+    if not main_ties or main_ties['above_limit'] * 2 <= main_ties['tied_alignments']:
+        return prediction
+    core_ties = _tied_q20_evidence(forward, reverse, core, CONSERVATIVE_OVERLAP_SCORES)
+    if (not core_ties or not core_ties['min_q20_base_mismatches']
+            or core_ties['above_limit_with_repeated_gaps'] * 2 <= core_ties['tied_alignments']):
+        return prediction
+    evidence = {'main_ties': main_ties, 'core_ties': core_ties, 'limit': MAX_Q20_CONFLICT_RATE}
+    return {
+        'label': 'Contig2', 'state': 'separate', 'generated': False,
+        'decision_rule': 'qt20_window10_tied_conflict',
+        'rejection_evidence': {'qt20_window10_tied_conflict': evidence},
+        'reasons': [
+            f"20/10에서 같은 겹침의 최고 점수 배치를 전부 비교했을 때 Q20 충돌률이 {MAX_Q20_CONFLICT_RATE:.0%}를 넘는 배치가 "
+            f"기본 {main_ties['above_limit']:,}/{main_ties['tied_alignments']:,}개, "
+            f"보수적 {core_ties['above_limit']:,}/{core_ties['tied_alignments']:,}개입니다. "
+            "보수적 배치 모두에 양쪽 Q20 이상 염기 불일치가 남고, 충돌 기준을 넘으면서 복수 Q20 Gap 구간이 있는 배치도 "
+            "과반수여서 기본 정렬의 첫 배치만으로 연결을 허용하지 않습니다."
+        ],
+    }
+
+
 def assembly_support_summary(rows):
     """생성 예상 정렬에서 길이·두 read 지지를 계산한다. 실제 조립 Q를 추정하지 않는다.
 
@@ -2479,10 +2593,12 @@ def analyze_reads(reads):
         lengths = [len(forward.sequence), len(reverse.sequence)]
         quality_bases = [usable_quality_bases(forward), usable_quality_bases(reverse)]
         overlap = inspect_overlap(forward, reverse)
+        prediction = predict_contig(lengths, overlap, quality_bases)
+        if condition.label == '20/10':
+            prediction = confirm_qt20_window10_join(prediction, overlap, forward, reverse)
         rows.append({
             "condition": asdict(condition), "lengths": lengths, "quality_bases": quality_bases,
-            "trim_metadata": [item[1] for item in processed],
-            "overlap": overlap, "prediction": predict_contig(lengths, overlap, quality_bases),
+            "trim_metadata": [item[1] for item in processed], "overlap": overlap, "prediction": prediction,
         })
     assembly_support_summary(rows)
     return rows
@@ -2765,6 +2881,10 @@ def recommend_rerun(reads, rows):
 def plain_reason(reason, row):
     """기존 판정 규칙을 바꾸지 않고 그 의미를 쉬운 문장으로 설명한다."""
     o = row['overlap'] or {}
+    if reason.startswith('20/10에서 같은 겹침의 최고 점수 배치를'):
+        return ('기본 정렬에서는 연결할 수 있어 보였지만, 점수가 같은 배치를 모두 확인하니 두 방식 모두에서 '
+                '대부분의 배치가 품질 충돌 기준을 넘었습니다. 보수적 정렬에서는 양쪽이 품질 좋게 읽었는데 '
+                '서로 다른 염기가 항상 남아 Contig2로 예상합니다.')
     if reason.startswith('짧은 겹침의 양끝에 걸친 단염기 Gap 세 곳이'):
         return ('처음 맞춘 위치에서는 품질 기준을 넘는 차이가 하나처럼 보이지만, '
                 '같은 점수의 위치를 비교해도 길이 차이 세 곳이 남습니다. '
@@ -3092,6 +3212,20 @@ def render_alignment_detail(row):
                 st.write(f"겹침 {core['paired_bases']} bp · 빈칸 {core['gaps']}개 · 연결 끝에서 대응하지 않는 염기 {core['junction_unaligned']} bp")
                 st.code(alignment_preview(core, width=70), language=None)
             compensation = row['prediction'].get('rejection_evidence', {}).get('compensating_gap_conflicts')
+            tied_conflicts = row['prediction'].get('rejection_evidence', {}).get('qt20_window10_tied_conflict')
+            if tied_conflicts:
+                st.write('**20/10 동점 배치의 Q20 충돌 비교**')
+                limit = tied_conflicts['limit']
+                items = []
+                for name, k in [('기본 정렬', 'main_ties'), ('보수적 정렬', 'core_ties')]:
+                    e = tied_conflicts[k]
+                    lo, hi = e['conflict_rate_range']
+                    items.append({'방식': name, '선택 배치 충돌률': f"{e['selected_conflict_rate']:.2%}",
+                                  '동점 배치의 충돌률 범위': f'{lo:.2%}–{hi:.2%}',
+                                  f'{limit:.0%} 초과 배치': f"{e['above_limit']:,} / {e['tied_alignments']:,}"})
+                st.dataframe(pd.DataFrame(items), hide_index=True, width="stretch")
+                st.caption('같은 읽기 구간을 같은 점수로 정렬한 배치들입니다. 충돌률은 Q20 지지가 있는 위치 중 '
+                           '충돌의 비중으로, 조립 실패 확률을 뜻하지 않습니다.')
             if compensation and core:
                 st.write('**반대 방향 Gap 배치와 비교한 고품질 염기 차이**')
                 st.caption('같은 read의 같은 양끝 구간을 비교한 결과입니다. 아래는 보수적 배치에서 두 방향 모두 Q30 이상인 염기 차이의 원본 위치입니다.')
