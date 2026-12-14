@@ -3,7 +3,7 @@
 실행: python -m streamlit run "app_Streamlit(5).py"
 설치(Python 3.12 권장): python -m pip install -r requirements.txt
 
-기본 일곱 조건을 비교한다. 20/10과 30/10의 일부 긴 겹침에서 Gap 배치를
+기본 일곱 조건을 비교한다. 20/10, 30, 30/10에서 일부 동점 정렬과 Gap 배치를
 한 번 더 확인한다. 결과는 경험적 예측이며 실제 조립 결과나 검증된 성공 확률이 아니다.
 """
 
@@ -25,7 +25,7 @@ from Bio import SeqIO
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
-APP_VERSION = "2026.12.08-ab1-v30"
+APP_VERSION = "2026.12.14-ab1-v31"
 RERUN_RULE_VERSION = "quality-review-v1"
 # 재반응 전후 검증 전의 보수적 검토 기준. 성공 확률이나 사내 SOP가 아니다.
 RERUN_REFERENCE_FRACTION = 0.80
@@ -45,6 +45,9 @@ CONSERVATIVE_OVERLAP_SCORES = (1, -2, -4, -3)
 # 20/10 동점 비교의 계산 상한. 전체 확인이 불가능하면 기존 판정을 유지한다.
 MAX_QT20_10_TIED_ALIGNMENTS = 8192
 MAX_QT20_10_TIED_READ_POSITIONS = 2_500_000
+# 20/10·30에서 한 방향에 치우친 Gap을 확인한다. 전체 경로를 검사할 수 있을 때만 적용한다.
+MIN_RECURRING_Q20_SITES = 5
+MAX_TIED_GAP_PATH_SEGMENTS = 1_000_000
 MAX_Q20_JUNCTION = 10
 MAX_GAP_RUN = 5
 CONFLICT_CLUSTER_COLUMNS = 100
@@ -2472,8 +2475,8 @@ def _q20_alignment_path(coords, fseq, rseq, fq, rq):
     return matches, conflicts, mismatches, gap_regions
 
 
-def _tied_q20_evidence(forward, reverse, selected, scores):
-    """같은 방향과 양끝에서 최고 점수인 배치 전부를 비교한다."""
+def _optimal_paths(forward, reverse, selected, scores):
+    """반대 방향에 동점이 없고 최고 점수 경로 수를 정확히 아는 경우만 반환한다."""
     fseq, raw_r = normalize_sequence(forward.sequence), normalize_sequence(reverse.sequence)
     complement_r = str(Seq(raw_r).reverse_complement())
     complemented = selected['reverse_orientation'] == 'Reverse complement'
@@ -2490,6 +2493,15 @@ def _tied_q20_evidence(forward, reverse, selected, scores):
         count = len(candidates)
     except OverflowError:
         return None
+    return candidates, count, fseq, rseq, fq, rq
+
+
+def _tied_q20_evidence(forward, reverse, selected, scores):
+    """같은 방향과 양끝에서 최고 점수인 배치 전부를 비교한다."""
+    paths = _optimal_paths(forward, reverse, selected, scores)
+    if not paths:
+        return None
+    candidates, count, fseq, rseq, fq, rq = paths
     start = [selected['forward_start'], selected['reverse_start']]
     end = [selected['forward_end'], selected['reverse_end']]
     span = sum(end) - sum(start)
@@ -2556,17 +2568,188 @@ def confirm_qt20_window10_join(prediction, overlap, forward, reverse):
     }
 
 
-def confirm_qt30_window10_join(prediction, overlap, forward, reverse):
-    """30/10의 긴 겹침에서 한쪽에 반복되고 반대쪽에도 남는 Gap을 재검사한다.
+def _same_single_gap_paths(forward, reverse, reference, scores):
+    """모든 최고 점수 경로의 양끝과 단염기 Gap의 방향·read 위치 범위를 확인한다.
 
-    기존 양방향 반복 검사와 같이 최소 네 곳의 Q20 Gap을 요구한다.
+    일치 구간과 단염기 Gap이 교대하는 정렬만 대상으로 한다. 정렬 문자열을
+    경로마다 만들지 않고 각 Gap 양끝의 좌표를 검사한다. 허용 위치는 기존
+    동점 검사에서 같은 염기만 통과해 얻은 범위다.
+    """
+    paths = _optimal_paths(forward, reverse, reference, scores)
+    if not paths:
+        return None
+    candidates, count, *_ = paths
+    gaps = reference['equivalent_gap_support']
+    segments = 2 * len(gaps) + 1
+    if not count or count * segments > MAX_TIED_GAP_PATH_SEGMENTS:
+        return None
+    start = [reference['forward_start'], reference['reverse_start']]
+    end = [reference['forward_end'], reference['reverse_end']]
+    expected = []
+    for gap in gaps:
+        kind, positions = _equivalent_gap_source_key(reference, gap)
+        # F Gap이면 R의 좌표만, R Gap이면 F의 좌표만 1 증가한다.
+        axis = 1 if kind == 'F Gap' else 0
+        expected.append((axis, set(positions)))
+    for path in candidates:
+        coords = path.coordinates.T.tolist()
+        if len(coords) != segments + 1 or coords[0] != start or coords[-1] != end:
+            return None
+        for j, (axis, positions) in enumerate(expected):
+            a, b = coords[2*j+1], coords[2*j+2]
+            if (b[axis] != a[axis] + 1 or b[1-axis] != a[1-axis]
+                    or b[axis] not in positions):
+                return None
+    return count
+
+
+def confirm_asymmetric_gap_join(label, prediction, overlap, forward, reverse):
+    """20/10·30의 긴 겹침에서 한 방향에 몰려 기존 양방향 검사를 통과한 Gap을 확인한다."""
+    if (label not in ('20/10', '30') or not prediction['generated']
+            or prediction.get('decision_rule') or prediction.get('applied_corrections')
+            or not overlap or overlap['paired_bases'] <= MAX_SHORT_GAP_PAIR_BASES
+            or overlap['connection'] not in ('F → R', 'R → F') or overlap['junction_unaligned']
+            or overlap['ambiguous'] or overlap['mismatches'] or overlap['longest_gap'] != 1
+            or overlap['q20_gap_conflicts'] < MIN_RECURRING_Q20_SITES + 1
+            or (overlap['q20_matches'] + overlap['q20_conflicts'])
+                < LONG_OVERLAP_MAX_Q20_FRACTION * len(overlap['markers'])):
+        return prediction
+    core = overlap.get('core_alignment')
+    if not core or not _same_alignment_span(overlap, core):
+        return prediction
+    gaps = overlap['equivalent_gap_support']
+    if len(gaps) != overlap['gaps']:
+        return prediction
+    regions = [{
+        'kind': g['kind'], 'first_column': g['placements'][0]['column'],
+        'last_column': g['placements'][-1]['column'], 'min_support_q': g['min_support_q'],
+        'max_support_q': g['max_support_q'],
+    } for g in gaps]
+    # 두 Gap이 인접하거나 서로 이동 범위를 침범하면 독립된 구간으로 세지 않는다.
+    if any(a['last_column'] + 1 >= b['first_column'] for a, b in zip(regions, regions[1:])):
+        return prediction
+    stable = [g for g in regions if g['min_support_q'] >= 20]
+    counts = {role: sum(g['kind'] == role + ' Gap' for g in stable) for role in ('F', 'R')}
+    if min(counts.values()) != 1 or max(counts.values()) < MIN_RECURRING_Q20_SITES:
+        return prediction
+    # 양방향의 강한 차이가 동점 위치 범위까지 포함해 같은 100열 안에 있어야 한다.
+    strong = [g for g in stable if g['min_support_q'] >= CORE_CONFLICT_QUALITY_LIMIT]
+    pair = next(((a, b) for i, a in enumerate(strong) for b in strong[i+1:]
+                 if a['kind'] != b['kind']
+                 and b['last_column'] - a['first_column'] < CONFLICT_CLUSTER_COLUMNS), None)
+    if not pair:
+        return prediction
+    checked = {}
+    for name, ref, scores in (('main', overlap, PRIMARY_OVERLAP_SCORES),
+                              ('conservative', core, CONSERVATIVE_OVERLAP_SCORES)):
+        count = _same_single_gap_paths(forward, reverse, ref, scores)
+        if not count:
+            return prediction
+        checked[name] = count
+    evidence = {'gap_counts': counts, 'gap_regions': stable, 'checked': checked,
+                'strong_pair_columns': [pair[0]['first_column'], pair[1]['last_column']],
+                'main_conflict_rate': overlap['q20_conflict_rate']}
+    rule = 'asymmetric_q20_gap_pair'
+    return {
+        'label': 'Contig2', 'state': 'separate', 'generated': False,
+        'decision_rule': rule, 'rejection_evidence': {rule: evidence},
+        'reasons': [
+            f"{label}의 전체 Q20 충돌률은 {overlap['q20_conflict_rate']:.2%}입니다. "
+            f"기본 {checked['main']:,}개와 보수적 {checked['conservative']:,}개의 최고 점수 배치에서 "
+            f"Q20 이상으로 남는 단염기 Gap은 F {counts['F']}곳, R {counts['R']}곳입니다. "
+            f"그중 서로 반대 방향인 두 곳은 같은 {CONFLICT_CLUSTER_COLUMNS}열 안에서 "
+            f"최저 지지 품질도 Q{CORE_CONFLICT_QUALITY_LIMIT} 이상이어서 Contig2로 예상합니다."
+        ],
+    }
+
+
+def _qt30_window10_terminal_tie(overlap, correction, forward, reverse):
+    """말단을 빼는 예외와 같은 점수로 Q20 일치를 모두 보존할 수 있는지 확인한다.
+
+    같은 위치의 두 Gap이 반복 염기 안에서 움직여도 Q20으로 지지되고, 짧은
+    정렬에서 빠진 염기 쌍이 모두 양쪽 Q20 일치인 경우만 비교한다. 최고 점수
+    후보에 다른 배치가 섞이거나 전체를 확인할 수 없으면 예외를 유지한다.
+    """
+    clipped = correction['core_alignment']
+    lost = overlap['paired_bases'] - clipped['paired_bases']
+    if (lost <= 0 or lost != overlap['q20_matches'] - clipped['q20_matches']
+            or lost != clipped['junction_unaligned'] or lost != clipped['junction_q20']
+            or overlap['q20_conflict_rate'] <= MAX_Q20_CONFLICT_RATE):
+        return None
+
+    def profile(item):
+        gaps = item['equivalent_gap_support']
+        if (item['mismatches'] or item['ambiguous'] or item['longest_gap'] != 1
+                or len(gaps) != item['gaps'] or any(g['min_support_q'] < 20 for g in gaps)):
+            return None
+        # 반복 염기에서 Gap 열 번호가 달라도 실제 read 위치 집합은 같다.
+        span = tuple(item[k] for k in ('connection', 'reverse_orientation', 'forward_start',
+                     'forward_end', 'reverse_start', 'reverse_end', 'q20_matches', 'junction_q20'))
+        return span, {_equivalent_gap_source_key(item, g) for g in gaps}
+
+    full_key, short_key = profile(overlap), profile(clipped)
+    if (not full_key or not short_key or {k[0] for k in full_key[1]} != {'F Gap', 'R Gap'}
+            or not short_key[1] < full_key[1]):
+        return None
+    counts = {'main': 0, 'full': 0, 'clipped': 0}
+    for scores, reference, primary in ((PRIMARY_OVERLAP_SCORES, overlap, True),
+                                       (CONSERVATIVE_OVERLAP_SCORES, clipped, False)):
+        candidates = _align_overlap(forward, reverse, scores,
+                                    alignment_limit=MAX_TIED_CORE_ALIGNMENTS + 1, return_all=True)
+        best = [c for c in candidates if c['score'] == reference['score']]
+        if not best or len(best) > MAX_TIED_CORE_ALIGNMENTS:
+            return None
+        for item in best:
+            key = profile(item)
+            if key == full_key:
+                counts['main' if primary else 'full'] += 1
+            elif not primary and key == short_key:
+                counts['clipped'] += 1
+            else:
+                return None
+    if not all(counts.values()):
+        return None
+
+    def metrics(item):
+        return {k: item[k] for k in ('paired_bases', 'q20_matches', 'q20_gap_conflicts',
+                                      'q20_conflict_rate', 'junction_q20')}
+
+    return {'checked': counts, 'conservative_score': clipped['score'],
+            'full': metrics(overlap), 'clipped': metrics(clipped), 'q20_matches_lost': lost,
+            'gap_min_q': {g['kind']: g['min_support_q'] for g in overlap['equivalent_gap_support']},
+            'limit': MAX_Q20_CONFLICT_RATE}
+
+
+def confirm_qt30_window10_join(prediction, overlap, forward, reverse):
+    """30/10의 짧은 겹침에서는 말단 제외 동점을, 긴 겹침에서는 반복 Gap을 확인한다.
+
+    긴 겹침은 기존 양방향 반복 검사와 같이 최소 네 곳의 Q20 Gap을 요구한다.
     한쪽 세 곳 이상 / 반대쪽 한 곳인 경우에 한해, 반복되는 쪽에서 최저 지지
     Q가 30 이상인 Gap 두 곳 이상이 기본·보수적 정렬의 모든 최고 점수 배치에
     남아야 한다. 반복 염기 안에서 Gap이 움직인 경우 같은 위치 범위끼리 비교한다.
     """
-    if (not prediction['generated'] or prediction.get('decision_rule')
-            or prediction.get('applied_corrections') or not overlap):
+    if not prediction['generated'] or prediction.get('decision_rule') or not overlap:
         return prediction
+    corrections = prediction.get('applied_corrections', {})
+    if corrections:
+        if set(corrections) != {'supported_terminal_q20_gap_core'}:
+            return prediction
+        tie = _qt30_window10_terminal_tie(
+            overlap, corrections['supported_terminal_q20_gap_core'], forward, reverse)
+        if not tie:
+            return prediction
+        rule = 'qt30_window10_terminal_tie'
+        return {
+            'label': 'Contig2', 'state': 'separate', 'generated': False,
+            'decision_rule': rule, 'rejection_evidence': {rule: tie},
+            'reasons': [
+                f"30/10에서 말단을 유지해도 보수적 정렬 점수는 같고, 양쪽 Q20 일치가 "
+                f"{tie['clipped']['q20_matches']}개에서 {tie['full']['q20_matches']}개로 늘어납니다. "
+                f"두 Gap의 최저 지지 품질은 F Gap Q{tie['gap_min_q']['F Gap']}, "
+                f"R Gap Q{tie['gap_min_q']['R Gap']}입니다. 말단 제외 예외를 적용하지 않으면 "
+                f"Q20 충돌률이 {tie['full']['q20_conflict_rate']:.2%}로 기준 {tie['limit']:.0%}를 넘습니다."
+            ],
+        }
     core = overlap.get('core_alignment')
     if not core or overlap['connection'] not in ('F → R', 'R → F'):
         return prediction
@@ -2680,6 +2863,8 @@ def analyze_reads(reads):
             prediction = confirm_qt20_window10_join(prediction, overlap, forward, reverse)
         elif condition.label == '30/10':
             prediction = confirm_qt30_window10_join(prediction, overlap, forward, reverse)
+        if condition.label in ('20/10', '30'):
+            prediction = confirm_asymmetric_gap_join(condition.label, prediction, overlap, forward, reverse)
         rows.append({
             "condition": asdict(condition), "lengths": lengths, "quality_bases": quality_bases,
             "trim_metadata": [item[1] for item in processed], "overlap": overlap, "prediction": prediction,
@@ -2965,6 +3150,16 @@ def recommend_rerun(reads, rows):
 def plain_reason(reason, row):
     """기존 판정 규칙을 바꾸지 않고 그 의미를 쉬운 문장으로 설명한다."""
     o = row['overlap'] or {}
+    rule = row['prediction'].get('decision_rule')
+    if rule == 'qt30_window10_terminal_tie':
+        tie = row['prediction']['rejection_evidence'][rule]
+        return (f"끝을 빼면 Gap이 하나 줄지만, 양쪽 모두 Q20 이상인 일치도 {tie['q20_matches_lost']}개 사라집니다. "
+                f"같은 점수로 끝을 유지하면 Gap 두 곳이 남고 충돌률은 {tie['full']['q20_conflict_rate']:.2%}로 "
+                f"{tie['limit']:.0%} 기준을 넘어 Contig2로 예상합니다.")
+    if rule == 'asymmetric_q20_gap_pair':
+        counts = row['prediction']['rejection_evidence'][rule]['gap_counts']
+        return (f"전체 충돌률은 낮지만 동점 배치를 바꿔도 Q20 이상으로 지지되는 Gap이 F {counts['F']}곳, "
+                f"R {counts['R']}곳에 남습니다. 가까운 구간에 양방향 Q30 이상 차이도 있어 Contig2로 예상합니다.")
     if reason.startswith('20/10에서 같은 겹침의 최고 점수 배치를'):
         return ('기본 정렬에서는 연결할 수 있어 보였지만, 점수가 같은 배치를 모두 확인하니 두 방식 모두에서 '
                 '대부분의 배치가 품질 충돌 기준을 넘었습니다. 보수적 정렬에서는 양쪽이 품질 좋게 읽었는데 '
@@ -3298,8 +3493,33 @@ def render_alignment_detail(row):
                          "끝을 조금 다르게 잡아도 연결 근거가 유지되는지 보는 참고 자료입니다.")
                 st.write(f"겹침 {core['paired_bases']} bp · 빈칸 {core['gaps']}개 · 연결 끝에서 대응하지 않는 염기 {core['junction_unaligned']} bp")
                 st.code(alignment_preview(core, width=70), language=None)
-            compensation = row['prediction'].get('rejection_evidence', {}).get('compensating_gap_conflicts')
-            tied_conflicts = row['prediction'].get('rejection_evidence', {}).get('qt20_window10_tied_conflict')
+            rejected = row['prediction'].get('rejection_evidence', {})
+            compensation = rejected.get('compensating_gap_conflicts')
+            tie = rejected.get('qt30_window10_terminal_tie')
+            if tie:
+                st.write('**30/10 말단 제외 전후 비교**')
+                st.dataframe(pd.DataFrame([
+                    {'보수적 정렬': label, '점수': tie['conservative_score'], '동점 배치 수': tie['checked'][key],
+                     '겹침 (bp)': tie[key]['paired_bases'], '양쪽 Q20 일치': tie[key]['q20_matches'],
+                     'Q20 Gap 충돌': tie[key]['q20_gap_conflicts'],
+                     'Q20 충돌률': f"{tie[key]['q20_conflict_rate']:.2%}"}
+                    for key, label in [('full', '말단 유지'), ('clipped', '말단 제외')]
+                ]), hide_index=True, width='stretch')
+                st.caption(f"말단을 유지한 동점 배치의 최저 지지 품질은 F Gap Q{tie['gap_min_q']['F Gap']}, "
+                           f"R Gap Q{tie['gap_min_q']['R Gap']}입니다. 양쪽 Q20 일치를 보존하는 배치로 판정했습니다.")
+            asymmetric = rejected.get('asymmetric_q20_gap_pair')
+            if asymmetric:
+                checked = asymmetric['checked']
+                left, right = asymmetric['strong_pair_columns']
+                st.write('**동점 배치에서도 Q20 이상으로 남는 Gap**')
+                st.caption(f"기본 {checked['main']:,}개 · 보수적 {checked['conservative']:,}개를 비교했습니다. "
+                           f"정렬 {left}–{right}열 안에 서로 반대 방향인 Q30 이상 Gap이 있습니다.")
+                st.dataframe(pd.DataFrame([
+                    {'Gap 방향': g['kind'], '가능한 정렬 열': f"{g['first_column']}–{g['last_column']}",
+                     '최저 지지 Q': g['min_support_q'], '최고 지지 Q': g['max_support_q']}
+                    for g in asymmetric['gap_regions']
+                ]), hide_index=True, width='stretch')
+            tied_conflicts = rejected.get('qt20_window10_tied_conflict')
             if tied_conflicts:
                 st.write('**20/10 동점 배치의 Q20 충돌 비교**')
                 limit = tied_conflicts['limit']
@@ -3313,7 +3533,7 @@ def render_alignment_detail(row):
                 st.dataframe(pd.DataFrame(items), hide_index=True, width="stretch")
                 st.caption('같은 읽기 구간을 같은 점수로 정렬한 배치들입니다. 충돌률은 Q20 지지가 있는 위치 중 '
                            '충돌의 비중으로, 조립 실패 확률을 뜻하지 않습니다.')
-            repeated_gaps = row['prediction'].get('rejection_evidence', {}).get('qt30_window10_repeated_gap')
+            repeated_gaps = rejected.get('qt30_window10_repeated_gap')
             if repeated_gaps:
                 checked = repeated_gaps['checked']
                 st.write('**30/10 동점 배치에 남은 Gap**')
