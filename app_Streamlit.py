@@ -25,7 +25,7 @@ from Bio import SeqIO
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
-APP_VERSION = "2026.12.15-ab1-v32"
+APP_VERSION = "2026.12.16-ab1-v33"
 RERUN_RULE_VERSION = "quality-review-v1"
 # 재반응 전후 검증 전의 보수적 검토 기준. 성공 확률이나 사내 SOP가 아니다.
 RERUN_REFERENCE_FRACTION = 0.80
@@ -48,6 +48,9 @@ MAX_QT20_10_TIED_READ_POSITIONS = 2_500_000
 # 20/10·30에서 한 방향에 치우친 Gap을 확인한다. 전체 경로를 검사할 수 있을 때만 적용한다.
 MIN_RECURRING_Q20_SITES = 5
 MAX_TIED_GAP_PATH_SEGMENTS = 1_000_000
+# QT 30의 두 검사창에서 원본 F/R 위치가 같은 독립 구간만 센다.
+MIN_SHARED_QT30_GAPS = 3
+MIN_SHARED_QT30_STRONG_GAPS = 2
 MAX_Q20_JUNCTION = 10
 MAX_GAP_RUN = 5
 CONFLICT_CLUSTER_COLUMNS = 100
@@ -2887,6 +2890,141 @@ def confirm_qt30_window20_join(prediction, overlap, forward, reverse):
     }
 
 
+def _qt30_gap_sites(row):
+    """반복 염기 안의 동점 위치를 한 구간으로 모으고 원본 두 read의 좌표로 옮긴다."""
+    o, pred = row['overlap'], row['prediction']
+    if ((not pred['generated'] and pred.get('state') != 'separate')
+            or pred.get('decision_rule') or pred.get('applied_corrections')
+            or not o or o['paired_bases'] <= MAX_SHORT_GAP_PAIR_BASES
+            or o['connection'] not in ('F → R', 'R → F') or o['junction_unaligned']
+            or o['ambiguous'] or o['mismatches'] or o['longest_gap'] != 1
+            or o['q20_gap_conflicts'] < MIN_SHARED_QT30_GAPS
+            or o['q20_matches'] + o['q20_conflicts'] < LONG_OVERLAP_MAX_Q20_FRACTION * len(o['markers'])):
+        return {}
+    core = o.get('core_alignment')
+    if (not core or core['paired_bases'] <= MAX_SHORT_GAP_PAIR_BASES
+            or any(o[k] != core[k] for k in ('reverse_orientation', 'connection'))):
+        return {}
+    gaps = o['equivalent_gap_support']
+    if len(gaps) != o['gaps']:
+        return {}
+    f, r = row['trim_metadata']
+    rc = o['reverse_orientation'] == 'Reverse complement'
+    # 정렬 직전까지 소비한 염기 수(0부터). Gap마다 해당 방향의 소비량만 하나 줄어든다.
+    offset = [o['forward_start'], o['reverse_start']]
+    raw_start = (f['start_1based'] - 1, r['original_bases'] - r['end_1based'] if rc else r['start_1based'] - 1)
+    sites = {}
+    previous_end = 0
+    for g in gaps:
+        first, last = g['placements'][0]['column'], g['placements'][-1]['column']
+        if previous_end and first <= previous_end + 1:
+            return {}
+        previous_end = last
+        gap_axis = 0 if g['kind'] == 'F Gap' else 1
+        if g['min_support_q'] >= 20:
+            start = tuple(x + first - 1 for x in offset)
+            width = last - first + 1
+            # 두 read의 경계와 이동 폭이 모두 같아야 같은 Gap으로 인정한다.
+            f_pos, r_pos = raw_start[0] + start[0], raw_start[1] + start[1]
+            key = (g['kind'], f_pos, r_pos, width)
+            pos = r_pos if gap_axis == 0 else f_pos
+            if gap_axis == 0 and rc:
+                pos = r['original_bases'] - pos - width
+            sites[key] = {'start': start, 'region': {
+                'kind': g['kind'], 'first_column': first, 'last_column': last,
+                'min_support_q': g['min_support_q'], 'max_support_q': g['max_support_q'],
+                'source_read': 'R' if gap_axis == 0 else 'F', 'source_range': [pos + 1, pos + width],
+            }}
+        offset[gap_axis] -= 1
+    return sites
+
+
+def _qt30_supported_group(common, profiles):
+    """같은 방향에 Q20 세 곳 이상, 그중 두 곳 이상은 두 검사창 모두에서 Q30 이상."""
+    for kind in ('F Gap', 'R Gap'):
+        group = [key for key in common if key[0] == kind]
+        if len(group) < MIN_SHARED_QT30_GAPS:
+            continue
+        strong = sum(min(p[key]['region']['min_support_q'] for p in profiles)
+                     >= CORE_CONFLICT_QUALITY_LIMIT for key in group)
+        if strong >= MIN_SHARED_QT30_STRONG_GAPS:
+            return group, strong
+    return None
+
+
+def _qt30_shared_paths(row, pair, profile, common):
+    """양끝이나 그 밖의 Gap이 달라도 모든 최고 점수 경로에 남는 위치만 보존한다."""
+    o = row['overlap']
+    # 한 칸 움직이는 선분만 인정한다. 동점 범위를 이탈하거나 다른 read 경계로
+    # 옮겨 간 Gap은 방향이 같아도 제외한다. 후보 일부만 확인해서 판정을 바꾸지 않는다.
+    allowed = {}
+    for key in common:
+        f, r = profile[key]['start']
+        df, dr = (0, 1) if key[0] == 'F Gap' else (1, 0)
+        for shift in range(key[3]):
+            allowed[f + shift, r + shift, df, dr] = key
+    checked = {}
+    for name, ref, scores in (('main', o, PRIMARY_OVERLAP_SCORES),
+                              ('conservative', o['core_alignment'], CONSERVATIVE_OVERLAP_SCORES)):
+        paths = _optimal_paths(*pair, ref, scores)
+        if not paths or not 0 < paths[1] <= MAX_EQUIVALENT_GAP_PLACEMENTS:
+            return None
+        candidates, count, *_ = paths
+        checked[name] = count
+        for path in candidates:
+            coords = path.coordinates.T.tolist()
+            observed = {allowed.get((a, b, c - a, d - b))
+                        for (a, b), (c, d) in zip(coords, coords[1:])}
+            common.intersection_update(observed)
+            if len(common) < MIN_SHARED_QT30_GAPS:
+                return None
+    return checked
+
+
+def confirm_shared_qt30_joins(rows, trimmed_pairs):
+    """정렬 근거는 두 창에서 확인하고, 보정이 없는 일반 생성 판정만 변경한다."""
+    selected = [r for r in rows if r['condition']['label'] in ('30/10', '30/20')]
+    if len(selected) != 2 or not any(r['prediction']['generated'] for r in selected):
+        return
+    profiles = [_qt30_gap_sites(row) for row in selected]
+    common = profiles[0].keys() & profiles[1].keys()
+    if not _qt30_supported_group(common, profiles):
+        return
+    a, b = (row['overlap'] for row in selected)
+    if any(a[k] != b[k] for k in ('reverse_orientation', 'connection')):
+        return
+    checked = {}
+    for row, profile in zip(selected, profiles):
+        label = row['condition']['label']
+        checked[label] = _qt30_shared_paths(row, trimmed_pairs[label], profile, common)
+        if not checked[label]:
+            return
+    supported = _qt30_supported_group(common, profiles)
+    if not supported:
+        return
+    group, strong = supported
+    rule = 'qt30_shared_directional_gaps'
+    for row, profile in zip(selected, profiles):
+        # 다른 창이 먼저 분리로 판정됐어도 그 창의 정렬은 비교하되, 기존 사유를 보존한다.
+        if not row['prediction']['generated']:
+            continue
+        label = row['condition']['label']
+        regions = [profile[k]['region'] for k in profile if k in group]
+        rate = row['overlap']['q20_conflict_rate']
+        evidence = {'gap_regions': regions, 'shared_q30_count': strong, 'checked': checked,
+                    'main_conflict_rate': rate}
+        row['prediction'] = {
+            'label': 'Contig2', 'state': 'separate', 'generated': False,
+            'decision_rule': rule, 'rejection_evidence': {rule: evidence},
+            'reasons': [
+                f"{label}의 Q20 충돌률은 {rate:.2%}입니다. 30/10과 30/20의 기본·보수적 정렬에서 "
+                f"최고 점수 배치를 모두 비교해도 같은 원본 위치에 {regions[0]['kind']} "
+                f"{len(regions)}곳이 남습니다. 최저 지지 품질은 모두 Q20 이상이고 그중 "
+                f"{strong}곳은 Q{CORE_CONFLICT_QUALITY_LIMIT} 이상이어서 Contig2로 예상합니다."
+            ],
+        }
+
+
 def assembly_support_summary(rows):
     """생성 예상 정렬에서 길이·두 read 지지를 계산한다. 실제 조립 Q를 추정하지 않는다.
 
@@ -2918,9 +3056,12 @@ def analyze_reads(reads):
     if len(reads) != 2:
         raise ValueError("F/R 두 개의 AB1 파일이 필요합니다.")
     rows = []
+    trimmed_pairs = {}
     for condition in CONDITIONS:
         processed = [trim_read(read, condition) for read in reads]
         forward, reverse = (item[0] for item in processed)
+        if condition.label in ('30/10', '30/20'):
+            trimmed_pairs[condition.label] = (forward, reverse)
         lengths = [len(forward.sequence), len(reverse.sequence)]
         quality_bases = [usable_quality_bases(forward), usable_quality_bases(reverse)]
         overlap = inspect_overlap(forward, reverse)
@@ -2937,6 +3078,7 @@ def analyze_reads(reads):
             "condition": asdict(condition), "lengths": lengths, "quality_bases": quality_bases,
             "trim_metadata": [item[1] for item in processed], "overlap": overlap, "prediction": prediction,
         })
+    confirm_shared_qt30_joins(rows, trimmed_pairs)
     assembly_support_summary(rows)
     return rows
 
@@ -3219,6 +3361,13 @@ def plain_reason(reason, row):
     """기존 판정 규칙을 바꾸지 않고 그 의미를 쉬운 문장으로 설명한다."""
     o = row['overlap'] or {}
     rule = row['prediction'].get('decision_rule')
+    if rule == 'qt30_shared_directional_gaps':
+        shared = row['prediction']['rejection_evidence'][rule]
+        regions = shared['gap_regions']
+        return (f"전체 일치율은 {o['gap_identity']:.2f}%이지만, 30/10과 30/20에서 정렬 방법과 "
+                f"동점 위치를 바꿔도 {regions[0]['kind'][0]} 쪽에 한 염기씩 차이 나는 구간이 "
+                f"{len(regions)}곳 남습니다. 이 중 {shared['shared_q30_count']}곳은 최저 지지 품질도 "
+                f"Q{CORE_CONFLICT_QUALITY_LIMIT} 이상이어서 Contig2로 예상합니다.")
     if rule == 'qt30_window20_gap_mismatch':
         evidence = row['prediction']['rejection_evidence'][rule]
         return (f"전체 일치율은 {o['gap_identity']:.2f}%이지만, 같은 점수의 배치에서 양방향에 걸쳐 "
@@ -3580,6 +3729,19 @@ def render_alignment_detail(row):
                 ]), hide_index=True, width='stretch')
                 st.caption(f"말단을 유지한 동점 배치의 최저 지지 품질은 F Gap Q{tie['gap_min_q']['F Gap']}, "
                            f"R Gap Q{tie['gap_min_q']['R Gap']}입니다. 양쪽 Q20 일치를 보존하는 배치로 판정했습니다.")
+            shared = rejected.get('qt30_shared_directional_gaps')
+            if shared:
+                st.write('**30/10과 30/20에서 같은 위치에 남는 단염기 Gap**')
+                st.caption('확인한 최고 점수 배치 수: ' + ' · '.join(
+                    f"{label} 기본 {counts['main']:,}개, 보수적 {counts['conservative']:,}개"
+                    for label, counts in shared['checked'].items()))
+                st.dataframe(pd.DataFrame([
+                    {'Gap 방향': g['kind'], '현재 정렬 열': f"{g['first_column']}–{g['last_column']}",
+                     '반대쪽 원본 위치': f"{g['source_read']} {g['source_range'][0]}–{g['source_range'][1]}",
+                     '최저 지지 Q': g['min_support_q'], '최고 지지 Q': g['max_support_q']}
+                    for g in shared['gap_regions']
+                ]), hide_index=True, width='stretch')
+                st.caption('범위는 한 염기 차이를 놓을 수 있는 동점 위치입니다. 한 구간은 한 번만 셉니다.')
             asymmetric = rejected.get('asymmetric_q20_gap_pair')
             gap_mismatch = rejected.get('qt30_window20_gap_mismatch')
             if gap_mismatch:
