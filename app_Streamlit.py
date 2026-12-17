@@ -25,7 +25,7 @@ from Bio import SeqIO
 from Bio.Align import PairwiseAligner
 from Bio.Seq import Seq
 
-APP_VERSION = "2026.12.16-ab1-v33"
+APP_VERSION = "2026.12.17-ab1-v34"
 RERUN_RULE_VERSION = "quality-review-v1"
 # 재반응 전후 검증 전의 보수적 검토 기준. 성공 확률이나 사내 SOP가 아니다.
 RERUN_REFERENCE_FRACTION = 0.80
@@ -47,6 +47,9 @@ MAX_QT20_10_TIED_ALIGNMENTS = 8192
 MAX_QT20_10_TIED_READ_POSITIONS = 2_500_000
 # 20/10·30에서 한 방향에 치우친 Gap을 확인한다. 전체 경로를 검사할 수 있을 때만 적용한다.
 MIN_RECURRING_Q20_SITES = 5
+# 30 단독에서만 적용하는 비대칭 기준. 반대쪽 한 곳도 모든 배치에서 Q30이어야 한다.
+QT30_RECURRENT_Q20_SITES = 4
+QT30_MIN_RECURRENT_Q30_SITES = 3
 MAX_TIED_GAP_PATH_SEGMENTS = 1_000_000
 # QT 30의 두 검사창에서 원본 F/R 위치가 같은 독립 구간만 센다.
 MIN_SHARED_QT30_GAPS = 3
@@ -2615,12 +2618,13 @@ def _same_single_gap_paths(forward, reverse, reference, scores, *, required_pair
 
 def confirm_asymmetric_gap_join(label, prediction, overlap, forward, reverse):
     """20/10·30의 긴 겹침에서 한 방향에 몰려 기존 양방향 검사를 통과한 Gap을 확인한다."""
+    min_sites = QT30_RECURRENT_Q20_SITES if label == '30' else MIN_RECURRING_Q20_SITES
     if (label not in ('20/10', '30') or not prediction['generated']
             or prediction.get('decision_rule') or prediction.get('applied_corrections')
             or not overlap or overlap['paired_bases'] <= MAX_SHORT_GAP_PAIR_BASES
             or overlap['connection'] not in ('F → R', 'R → F') or overlap['junction_unaligned']
             or overlap['ambiguous'] or overlap['mismatches'] or overlap['longest_gap'] != 1
-            or overlap['q20_gap_conflicts'] < MIN_RECURRING_Q20_SITES + 1
+            or overlap['q20_gap_conflicts'] < min_sites + 1
             or (overlap['q20_matches'] + overlap['q20_conflicts'])
                 < LONG_OVERLAP_MAX_Q20_FRACTION * len(overlap['markers'])):
         return prediction
@@ -2640,12 +2644,20 @@ def confirm_asymmetric_gap_join(label, prediction, overlap, forward, reverse):
         return prediction
     stable = [g for g in regions if g['min_support_q'] >= 20]
     counts = {role: sum(g['kind'] == role + ' Gap' for g in stable) for role in ('F', 'R')}
-    if min(counts.values()) != 1 or max(counts.values()) < MIN_RECURRING_Q20_SITES:
+    if min(counts.values()) != 1 or max(counts.values()) < min_sites:
         return prediction
-    # 양방향의 강한 차이가 동점 위치 범위까지 포함해 같은 100열 안에 있어야 한다.
     strong = [g for g in stable if g['min_support_q'] >= CORE_CONFLICT_QUALITY_LIMIT]
+    # 기존 5:1 이상은 서로 반대인 Q30 두 곳을 비교한다. 30 단독의 4:1에서는
+    # 다섯 Gap 모두 Q20이어야 하고, Q30이 한쪽 3곳 이상·반대쪽 1곳이어야 한다.
+    # 이때는 반복되는 쪽의 Q30 두 곳이 이동 범위까지 같은 100열 안에 있어야 한다.
+    concentrated = label == '30' and max(counts.values()) == QT30_RECURRENT_Q20_SITES
+    if concentrated:
+        strong_counts = {role: sum(g['kind'] == role + ' Gap' for g in strong) for role in counts}
+        if (len(stable) != len(regions) or min(strong_counts.values()) != 1
+                or max(strong_counts.values()) < QT30_MIN_RECURRENT_Q30_SITES):
+            return prediction
     pair = next(((a, b) for i, a in enumerate(strong) for b in strong[i+1:]
-                 if a['kind'] != b['kind']
+                 if (a['kind'] == b['kind']) == concentrated
                  and b['last_column'] - a['first_column'] < CONFLICT_CLUSTER_COLUMNS), None)
     if not pair:
         return prediction
@@ -2659,6 +2671,22 @@ def confirm_asymmetric_gap_join(label, prediction, overlap, forward, reverse):
     evidence = {'gap_counts': counts, 'gap_regions': stable, 'checked': checked,
                 'strong_pair_columns': [pair[0]['first_column'], pair[1]['last_column']],
                 'main_conflict_rate': overlap['q20_conflict_rate']}
+    if concentrated:
+        rule = 'qt30_concentrated_gaps'
+        evidence['q30_counts'] = strong_counts
+        return {
+            'label': 'Contig2', 'state': 'separate', 'generated': False,
+            'decision_rule': rule, 'rejection_evidence': {rule: evidence},
+            'reasons': [
+                f"30의 전체 Q20 충돌률은 {overlap['q20_conflict_rate']:.2%}입니다. "
+                f"기본 {checked['main']:,}개와 보수적 {checked['conservative']:,}개의 최고 점수 배치에서 "
+                f"단염기 Gap이 Q20 이상으로 F {counts['F']}곳, R {counts['R']}곳에 남습니다. "
+                f"최저 지지 품질이 Q{CORE_CONFLICT_QUALITY_LIMIT} 이상인 곳은 "
+                f"F {strong_counts['F']}곳, R {strong_counts['R']}곳입니다. "
+                f"그중 같은 방향 두 곳이 정렬 {pair[0]['first_column']}–{pair[1]['last_column']}열에 "
+                "모여 있어 Contig2로 예상합니다."
+            ],
+        }
     rule = 'asymmetric_q20_gap_pair'
     return {
         'label': 'Contig2', 'state': 'separate', 'generated': False,
@@ -3378,6 +3406,13 @@ def plain_reason(reason, row):
         return (f"끝을 빼면 Gap이 하나 줄지만, 양쪽 모두 Q20 이상인 일치도 {tie['q20_matches_lost']}개 사라집니다. "
                 f"같은 점수로 끝을 유지하면 Gap 두 곳이 남고 충돌률은 {tie['full']['q20_conflict_rate']:.2%}로 "
                 f"{tie['limit']:.0%} 기준을 넘어 Contig2로 예상합니다.")
+    if rule == 'qt30_concentrated_gaps':
+        evidence = row['prediction']['rejection_evidence'][rule]
+        counts, strong = evidence['gap_counts'], evidence['q30_counts']
+        return (f"전체 일치율은 {o['gap_identity']:.2f}%이지만, 동점 배치를 모두 확인해도 한 염기 차이가 "
+                f"F 쪽 {counts['F']}곳, R 쪽 {counts['R']}곳에 남습니다. 그중 최저 지지 품질이 "
+                f"Q{CORE_CONFLICT_QUALITY_LIMIT} 이상인 {sum(strong.values())}곳에는 같은 방향으로 "
+                "가까이 반복되는 두 곳이 있어 Contig2로 예상합니다.")
     if rule == 'asymmetric_q20_gap_pair':
         counts = row['prediction']['rejection_evidence'][rule]['gap_counts']
         return (f"전체 충돌률은 낮지만 동점 배치를 바꿔도 Q20 이상으로 지지되는 Gap이 F {counts['F']}곳, "
@@ -3742,6 +3777,7 @@ def render_alignment_detail(row):
                     for g in shared['gap_regions']
                 ]), hide_index=True, width='stretch')
                 st.caption('범위는 한 염기 차이를 놓을 수 있는 동점 위치입니다. 한 구간은 한 번만 셉니다.')
+            concentrated = rejected.get('qt30_concentrated_gaps')
             asymmetric = rejected.get('asymmetric_q20_gap_pair')
             gap_mismatch = rejected.get('qt30_window20_gap_mismatch')
             if gap_mismatch:
@@ -3757,11 +3793,19 @@ def render_alignment_detail(row):
                 st.write('**동점 배치에서도 Q20 이상으로 남는 Gap**')
                 st.caption(f"기본 {checked['main']:,}개 · 보수적 {checked['conservative']:,}개를 비교했습니다. "
                            f"정렬 {left}–{right}열 안에 서로 반대 방향인 Q30 이상 Gap이 있습니다.")
-            if asymmetric or gap_mismatch:
+            if concentrated:
+                checked = concentrated['checked']
+                left, right = concentrated['strong_pair_columns']
+                counts = concentrated['q30_counts']
+                st.write('**30 단독 조건에서 반복되는 단염기 Gap**')
+                st.caption(f"기본 {checked['main']:,}개 · 보수적 {checked['conservative']:,}개를 비교했습니다. "
+                           f"최저 지지 Q{CORE_CONFLICT_QUALITY_LIMIT} 이상은 F {counts['F']}곳, R {counts['R']}곳입니다. "
+                           f"정렬 {left}–{right}열에 같은 방향의 두 곳이 있습니다.")
+            if asymmetric or gap_mismatch or concentrated:
                 st.dataframe(pd.DataFrame([
                     {'Gap 방향': g['kind'], '가능한 정렬 열': f"{g['first_column']}–{g['last_column']}",
                      '최저 지지 Q': g['min_support_q'], '최고 지지 Q': g['max_support_q']}
-                    for g in (asymmetric or gap_mismatch)['gap_regions']
+                    for g in (asymmetric or gap_mismatch or concentrated)['gap_regions']
                 ]), hide_index=True, width='stretch')
             tied_conflicts = rejected.get('qt20_window10_tied_conflict')
             if tied_conflicts:
